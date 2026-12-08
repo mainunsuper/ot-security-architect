@@ -199,8 +199,10 @@ def summarize_claroty_assets(file_bytes: bytes, filename: str) -> str:
     except Exception as e:
         return f"[{filename}] 엑셀 파싱 참고 오류: {e}"
 
+import re
+
 def render_mermaid_to_editable_ppt_slide(slide, mermaid_code: str, top_offset_in: float = 0.78) -> bool:
-    """Mermaid SVG 벡터 좌표를 파싱하여 파워포인트 네이티브 편집 가능 도형/선/텍스트로 1:1 변환"""
+    """Mermaid SVG 좌표를 정밀 파싱하여 선 이탈·글자 넘침 없는 파워포인트 편집 가능 도형으로 1:1 변환"""
     try:
         clean_code = mermaid_code.strip()
         encoded = base64.urlsafe_b64encode(clean_code.encode("utf-8")).decode("ascii")
@@ -217,8 +219,8 @@ def render_mermaid_to_editable_ppt_slide(slide, mermaid_code: str, top_offset_in
         if vb_w <= 0 or vb_h <= 0:
             return False
 
-        # 슬라이드 영역(가로 12.5인치 x 세로 6.45인치) 안에 비율 유지하며 스케일 계산
-        avail_w, avail_h = 12.5, 7.5 - top_offset_in - 0.25
+        # 슬라이드 여백(좌우 0.4인치, 상하 여유) 안에 비율 유지하여 배치
+        avail_w, avail_h = 12.53, 7.5 - top_offset_in - 0.25
         scale = min(avail_w / vb_w, avail_h / vb_h)
         offset_x = (13.333 - vb_w * scale) / 2
         offset_y = top_offset_in + (avail_h - vb_h * scale) / 2
@@ -231,11 +233,10 @@ def render_mermaid_to_editable_ppt_slide(slide, mermaid_code: str, top_offset_in
         def parse_translate(t_str: str):
             if not t_str or "translate" not in t_str:
                 return 0.0, 0.0
-            inner = t_str.split("translate(")[1].split(")")[0]
-            parts = [p.strip() for p in inner.replace(",", " ").split() if p.strip()]
-            tx = float(parts[0]) if len(parts) >= 1 else 0.0
-            ty = float(parts[1]) if len(parts) >= 2 else 0.0
-            return tx, ty
+            m = re.search(r"translate\(\s*([-\d.]+)[,\s]+([-\d.]+)\s*\)", t_str)
+            if m:
+                return float(m.group(1)), float(m.group(2))
+            return 0.0, 0.0
 
         NAVY = RGBColor(15, 23, 42)
         ZONE_BG = RGBColor(248, 250, 252)
@@ -245,59 +246,39 @@ def render_mermaid_to_editable_ppt_slide(slide, mermaid_code: str, top_offset_in
         LINE_COLOR = RGBColor(71, 85, 105)
         DARK_TEXT = RGBColor(15, 23, 42)
 
+        # 레이어 순서 보장(Zone 배경 → 연결선 → 장비 카드 → 텍스트)을 위해 요소 수집 후 일괄 생성
+        clusters, nodes, edges, labels = [], [], [], []
+
         def walk_svg(elem, acc_x=0.0, acc_y=0.0, group_cls=""):
             tx, ty = parse_translate(elem.attrib.get("transform", ""))
             cur_x, cur_y = acc_x + tx, acc_y + ty
             cls = f"{group_cls} {elem.attrib.get('class', '')}".strip()
             tag = elem.tag.split("}")[-1]
 
-            # 1) Zone(cluster) 및 노드(node) 사각형 → 편집 가능한 PPT 둥근 사각형 도형
             if tag == "rect" and ("cluster" in cls or "node" in cls):
                 rx = float(elem.attrib.get("x", 0)) + cur_x
                 ry = float(elem.attrib.get("y", 0)) + cur_y
                 rw = float(elem.attrib.get("width", 0))
                 rh = float(elem.attrib.get("height", 0))
                 if rw > 5 and rh > 5:
-                    shp = slide.shapes.add_shape(
-                        MSO_SHAPE.ROUNDED_RECTANGLE,
-                        Inches(to_in_x(rx)), Inches(to_in_y(ry)),
-                        Inches(to_in_w(rw)), Inches(to_in_h(rh)),
-                    )
-                    shp.fill.solid()
+                    item = (rx, ry, rw, rh)
                     if "cluster" in cls:
-                        shp.fill.fore_color.rgb = ZONE_BG
-                        shp.line.color.rgb = ZONE_BORDER
-                        shp.line.width = Pt(1.0)
+                        clusters.append(item)
                     else:
-                        shp.fill.fore_color.rgb = CARD_BG
-                        shp.line.color.rgb = CARD_BORDER
-                        shp.line.width = Pt(1.5)
+                        nodes.append(item)
 
-            # 2) 연결선(edgePath) → 시작/끝 좌표 기반 편집 가능한 PPT 커넥터
             elif tag == "path" and ("flowchart-link" in cls or "edge-thickness" in cls or "edgePath" in cls):
                 d_attr = elem.attrib.get("d", "")
-                nums = []
-                for token in d_attr.replace(",", " ").split():
-                    cleaned = "".join(ch for ch in token if ch in "0123456789.-")
-                    if cleaned and cleaned not in ("-", "."):
-                        try:
-                            nums.append(float(cleaned))
-                        except ValueError:
-                            pass
-                if len(nums) >= 4:
-                    x1, y1 = nums[0] + cur_x, nums[1] + cur_y
-                    x2, y2 = nums[-2] + cur_x, nums[-1] + cur_y
-                    conn = slide.shapes.add_connector(
-                        MSO_CONNECTOR.ELBOW,
-                        Inches(to_in_x(x1)), Inches(to_in_y(y1)),
-                        Inches(to_in_x(x2)), Inches(to_in_y(y2)),
-                    )
-                    conn.line.color.rgb = LINE_COLOR
-                    conn.line.width = Pt(1.4)
-                    if elem.attrib.get("stroke-dasharray"):
-                        conn.line.dash_style = MSO_LINE_DASH_STYLE.DASH
+                # M(시작점)과 마지막 좌표 쌍만 추출하여 슬라이드 이탈 원천 차단
+                pairs = re.findall(r"([-\d.]+)[,\s]+([-\d.]+)", d_attr)
+                if len(pairs) >= 2:
+                    x1, y1 = float(pairs[0][0]) + cur_x, float(pairs[0][1]) + cur_y
+                    x2, y2 = float(pairs[-1][0]) + cur_x, float(pairs[-1][1]) + cur_y
+                    # ViewBox 범위를 벗어나는 비정상 좌표 필터링
+                    if (vb_x - 20 <= x1 <= vb_x + vb_w + 20) and (vb_x - 20 <= x2 <= vb_x + vb_w + 20):
+                        is_dash = bool(elem.attrib.get("stroke-dasharray"))
+                        edges.append((x1, y1, x2, y2, is_dash))
 
-            # 3) 노드명·Zone명·연결선 라벨 텍스트 → 편집 가능한 PPT 텍스트 박스
             elif tag == "foreignObject":
                 fx = float(elem.attrib.get("x", 0)) + cur_x
                 fy = float(elem.attrib.get("y", 0)) + cur_y
@@ -306,29 +287,79 @@ def render_mermaid_to_editable_ppt_slide(slide, mermaid_code: str, top_offset_in
                 texts = [t.strip() for t in elem.itertext() if t.strip()]
                 full_txt = " ".join(texts)
                 if full_txt:
-                    tb = slide.shapes.add_textbox(
-                        Inches(to_in_x(fx) - 0.05), Inches(to_in_y(fy) - 0.02),
-                        Inches(max(to_in_w(fw) + 0.10, 0.75)), Inches(max(to_in_h(fh) + 0.04, 0.22)),
-                    )
-                    tf = tb.text_frame
-                    tf.word_wrap = True
-                    tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
-                    p = tf.paragraphs[0]
-                    p.text = full_txt
-                    p.alignment = PP_ALIGN.CENTER
-                    is_edge_lbl = "edgeLabel" in cls
-                    p.font.size = Pt(7.2 if is_edge_lbl else 8.5)
-                    p.font.bold = not is_edge_lbl
-                    p.font.color.rgb = NAVY if "cluster" in cls else DARK_TEXT
+                    labels.append((fx, fy, fw, fh, full_txt, cls))
 
             for child in elem:
                 walk_svg(child, cur_x, cur_y, cls)
 
         walk_svg(root)
-        return True
+
+        # 1) Zone(Cluster) 배경 박스 생성
+        for rx, ry, rw, rh in clusters:
+            shp = slide.shapes.add_shape(
+                MSO_SHAPE.RECTANGLE,
+                Inches(to_in_x(rx)), Inches(to_in_y(ry)),
+                Inches(to_in_w(rw)), Inches(to_in_h(rh)),
+            )
+            shp.fill.solid(); shp.fill.fore_color.rgb = ZONE_BG
+            shp.line.color.rgb = ZONE_BORDER; shp.line.width = Pt(1.0)
+            shp.shadow.inherit = False
+
+        # 2) 연결선 생성 (경로 이탈 없는 깔끔한 직각 커넥터)
+        for x1, y1, x2, y2, is_dash in edges:
+            conn_type = MSO_CONNECTOR.STRAIGHT if abs(x1 - x2) < 3 or abs(y1 - y2) < 3 else MSO_CONNECTOR.ELBOW
+            conn = slide.shapes.add_connector(
+                conn_type,
+                Inches(to_in_x(x1)), Inches(to_in_y(y1)),
+                Inches(to_in_x(x2)), Inches(to_in_y(y2)),
+            )
+            conn.line.color.rgb = LINE_COLOR; conn.line.width = Pt(1.25)
+            if is_dash:
+                conn.line.dash_style = MSO_LINE_DASH_STYLE.DASH
+
+        # 3) 장비 카드(Node) 생성
+        for rx, ry, rw, rh in nodes:
+            shp = slide.shapes.add_shape(
+                MSO_SHAPE.ROUNDED_RECTANGLE,
+                Inches(to_in_x(rx)), Inches(to_in_y(ry)),
+                Inches(to_in_w(rw)), Inches(to_in_h(rh)),
+            )
+            shp.fill.solid(); shp.fill.fore_color.rgb = CARD_BG
+            shp.line.color.rgb = CARD_BORDER; shp.line.width = Pt(1.5)
+            shp.shadow.inherit = False
+
+        # 4) 최상단 텍스트 라벨 배치 (글자 넘침 방지를 위해 폰트 자동 축소 및 여백 제로화)
+        for fx, fy, fw, fh, full_txt, cls in labels:
+            is_edge_lbl = "edgeLabel" in cls
+            is_cluster_lbl = "cluster" in cls
+            box_w = max(to_in_w(fw) + 0.18, 0.85)
+            box_h = max(to_in_h(fh) + 0.06, 0.22)
+            box_x = to_in_x(fx) - (box_w - to_in_w(fw)) / 2
+            box_y = to_in_y(fy) - 0.02
+
+            if is_edge_lbl:
+                # 연결선 라벨은 선 위에 글자가 읽히도록 흰색 배경 캡슐 적용
+                tb = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(box_x), Inches(box_y), Inches(box_w), Inches(box_h))
+                tb.fill.solid(); tb.fill.fore_color.rgb = CARD_BG; tb.line.fill.background()
+                tb.shadow.inherit = False
+            else:
+                tb = slide.shapes.add_textbox(Inches(box_x), Inches(box_y), Inches(box_w), Inches(box_h))
+
+            tf = tb.text_frame
+            tf.word_wrap = True
+            tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+            p = tf.paragraphs[0]
+            p.text = full_txt
+            p.alignment = PP_ALIGN.CENTER
+            # 스케일 비율에 맞춰 폰트 크기 자동 최적화 (글자 넘침 방지)
+            base_pt = 6.5 if is_edge_lbl else (8.0 if is_cluster_lbl else 7.5)
+            p.font.size = Pt(max(round(base_pt * min(scale * 1.35, 1.05), 1), 6.0))
+            p.font.bold = not is_edge_lbl
+            p.font.color.rgb = NAVY if is_cluster_lbl else DARK_TEXT
+
+        return len(nodes) > 0
     except Exception:
         return False
-
 
 def build_editable_pptx(result: ArchitectureDesignOutput, custom_mermaid_code: str | None = None) -> bytes:
     prs = Presentation()
@@ -548,15 +579,18 @@ def render_design_card(result_dict: dict, msg_idx: int):
         key=f"dl_pptx_{msg_idx}",
         type="primary"
     )
-def render_mermaid_diagram(mermaid_code: str, height: int = 520):
-    safe_code = mermaid_code.replace("`", "\\`")
+def render_mermaid_diagram(mermaid_code: str, height: int = 540):
+    safe_code = mermaid_code.replace("`", "\\`").replace("</script>", "<\\/script>")
     html_code = f"""
-    <div class="mermaid" style="background:white; padding:12px; border-radius:8px; overflow-x:auto;">
-    {safe_code}
+    <div id="mermaid-wrap" style="background:#ffffff; padding:16px; border-radius:8px; border:1px solid #e2e8f0; overflow-x:auto;">
+      <pre class="mermaid" style="margin:0; font-family:'Malgun Gothic',sans-serif;">
+{safe_code}
+      </pre>
     </div>
     <script type="module">
       import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
-      mermaid.initialize({{ startOnLoad: true, theme: 'default', securityLevel: 'loose' }});
+      mermaid.initialize({{ startOnLoad: false, theme: 'default', securityLevel: 'loose' }});
+      await mermaid.run({{ querySelector: '.mermaid' }});
     </script>
     """
     components.html(html_code, height=height, scrolling=True)
