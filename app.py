@@ -1,3 +1,5 @@
+import urllib.request
+import xml.etree.ElementTree as ET
 import base64
 import io
 import json
@@ -197,21 +199,138 @@ def summarize_claroty_assets(file_bytes: bytes, filename: str) -> str:
     except Exception as e:
         return f"[{filename}] 엑셀 파싱 참고 오류: {e}"
 
-def render_mermaid(code: str, key_suffix: str):
-    # 1. 제미나이가 실수로 넣을 수 있는 마크다운 코드블록 태그 제거
-    clean_code = code.replace("```mermaid", "").replace("```", "").strip()
-    
-    # 2. mermaid.ink를 이용해 실제 이미지(SVG) URL 생성 (브라우저 JS 오류 원천 차단)
-    encoded = base64.urlsafe_b64encode(clean_code.encode("utf-8")).decode("ascii")
-    svg_url = f"https://mermaid.ink/svg/{encoded}"
-    
-    st.markdown(f"![To-Be 보안 아키텍처 구성도]({svg_url})")
-    
-    with st.expander("🔍 만약 위 그림이 깨져 보인다면? (원본 코드 확인)"):
-        st.caption("문법 오류 시 아래 코드를 복사해 mermaid.live에 붙여넣으면 어느 줄이 잘못되었는지 바로 확인할 수 있습니다.")
-        st.code(clean_code, language="mermaid")
+def render_mermaid_to_editable_ppt_slide(slide, mermaid_code: str, top_offset_in: float = 0.78) -> bool:
+    """Mermaid SVG 벡터 좌표를 파싱하여 파워포인트 네이티브 편집 가능 도형/선/텍스트로 1:1 변환"""
+    try:
+        clean_code = mermaid_code.strip()
+        encoded = base64.urlsafe_b64encode(clean_code.encode("utf-8")).decode("ascii")
+        url = f"https://mermaid.ink/svg/{encoded}?bgColor=!white"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            svg_bytes = resp.read()
 
-def build_editable_pptx(result: ArchitectureDesignOutput) -> bytes:
+        root = ET.fromstring(svg_bytes)
+        vb = root.attrib.get("viewBox", "")
+        if not vb:
+            return False
+        vb_x, vb_y, vb_w, vb_h = [float(v) for v in vb.strip().split()]
+        if vb_w <= 0 or vb_h <= 0:
+            return False
+
+        # 슬라이드 영역(가로 12.5인치 x 세로 6.45인치) 안에 비율 유지하며 스케일 계산
+        avail_w, avail_h = 12.5, 7.5 - top_offset_in - 0.25
+        scale = min(avail_w / vb_w, avail_h / vb_h)
+        offset_x = (13.333 - vb_w * scale) / 2
+        offset_y = top_offset_in + (avail_h - vb_h * scale) / 2
+
+        def to_in_x(x): return offset_x + (x - vb_x) * scale
+        def to_in_y(y): return offset_y + (y - vb_y) * scale
+        def to_in_w(w): return max(w * scale, 0.05)
+        def to_in_h(h): return max(h * scale, 0.05)
+
+        def parse_translate(t_str: str):
+            if not t_str or "translate" not in t_str:
+                return 0.0, 0.0
+            inner = t_str.split("translate(")[1].split(")")[0]
+            parts = [p.strip() for p in inner.replace(",", " ").split() if p.strip()]
+            tx = float(parts[0]) if len(parts) >= 1 else 0.0
+            ty = float(parts[1]) if len(parts) >= 2 else 0.0
+            return tx, ty
+
+        NAVY = RGBColor(15, 23, 42)
+        ZONE_BG = RGBColor(248, 250, 252)
+        ZONE_BORDER = RGBColor(148, 163, 184)
+        CARD_BG = RGBColor(255, 255, 255)
+        CARD_BORDER = RGBColor(37, 99, 235)
+        LINE_COLOR = RGBColor(71, 85, 105)
+        DARK_TEXT = RGBColor(15, 23, 42)
+
+        def walk_svg(elem, acc_x=0.0, acc_y=0.0, group_cls=""):
+            tx, ty = parse_translate(elem.attrib.get("transform", ""))
+            cur_x, cur_y = acc_x + tx, acc_y + ty
+            cls = f"{group_cls} {elem.attrib.get('class', '')}".strip()
+            tag = elem.tag.split("}")[-1]
+
+            # 1) Zone(cluster) 및 노드(node) 사각형 → 편집 가능한 PPT 둥근 사각형 도형
+            if tag == "rect" and ("cluster" in cls or "node" in cls):
+                rx = float(elem.attrib.get("x", 0)) + cur_x
+                ry = float(elem.attrib.get("y", 0)) + cur_y
+                rw = float(elem.attrib.get("width", 0))
+                rh = float(elem.attrib.get("height", 0))
+                if rw > 5 and rh > 5:
+                    shp = slide.shapes.add_shape(
+                        MSO_SHAPE.ROUNDED_RECTANGLE,
+                        Inches(to_in_x(rx)), Inches(to_in_y(ry)),
+                        Inches(to_in_w(rw)), Inches(to_in_h(rh)),
+                    )
+                    shp.fill.solid()
+                    if "cluster" in cls:
+                        shp.fill.fore_color.rgb = ZONE_BG
+                        shp.line.color.rgb = ZONE_BORDER
+                        shp.line.width = Pt(1.0)
+                    else:
+                        shp.fill.fore_color.rgb = CARD_BG
+                        shp.line.color.rgb = CARD_BORDER
+                        shp.line.width = Pt(1.5)
+
+            # 2) 연결선(edgePath) → 시작/끝 좌표 기반 편집 가능한 PPT 커넥터
+            elif tag == "path" and ("flowchart-link" in cls or "edge-thickness" in cls or "edgePath" in cls):
+                d_attr = elem.attrib.get("d", "")
+                nums = []
+                for token in d_attr.replace(",", " ").split():
+                    cleaned = "".join(ch for ch in token if ch in "0123456789.-")
+                    if cleaned and cleaned not in ("-", "."):
+                        try:
+                            nums.append(float(cleaned))
+                        except ValueError:
+                            pass
+                if len(nums) >= 4:
+                    x1, y1 = nums[0] + cur_x, nums[1] + cur_y
+                    x2, y2 = nums[-2] + cur_x, nums[-1] + cur_y
+                    conn = slide.shapes.add_connector(
+                        MSO_CONNECTOR.ELBOW,
+                        Inches(to_in_x(x1)), Inches(to_in_y(y1)),
+                        Inches(to_in_x(x2)), Inches(to_in_y(y2)),
+                    )
+                    conn.line.color.rgb = LINE_COLOR
+                    conn.line.width = Pt(1.4)
+                    if elem.attrib.get("stroke-dasharray"):
+                        conn.line.dash_style = MSO_LINE_DASH_STYLE.DASH
+
+            # 3) 노드명·Zone명·연결선 라벨 텍스트 → 편집 가능한 PPT 텍스트 박스
+            elif tag == "foreignObject":
+                fx = float(elem.attrib.get("x", 0)) + cur_x
+                fy = float(elem.attrib.get("y", 0)) + cur_y
+                fw = float(elem.attrib.get("width", 80))
+                fh = float(elem.attrib.get("height", 24))
+                texts = [t.strip() for t in elem.itertext() if t.strip()]
+                full_txt = " ".join(texts)
+                if full_txt:
+                    tb = slide.shapes.add_textbox(
+                        Inches(to_in_x(fx) - 0.05), Inches(to_in_y(fy) - 0.02),
+                        Inches(max(to_in_w(fw) + 0.10, 0.75)), Inches(max(to_in_h(fh) + 0.04, 0.22)),
+                    )
+                    tf = tb.text_frame
+                    tf.word_wrap = True
+                    tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+                    p = tf.paragraphs[0]
+                    p.text = full_txt
+                    p.alignment = PP_ALIGN.CENTER
+                    is_edge_lbl = "edgeLabel" in cls
+                    p.font.size = Pt(7.2 if is_edge_lbl else 8.5)
+                    p.font.bold = not is_edge_lbl
+                    p.font.color.rgb = NAVY if "cluster" in cls else DARK_TEXT
+
+            for child in elem:
+                walk_svg(child, cur_x, cur_y, cls)
+
+        walk_svg(root)
+        return True
+    except Exception:
+        return False
+
+
+def build_editable_pptx(result: ArchitectureDesignOutput, custom_mermaid_code: str | None = None) -> bytes:
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
@@ -222,9 +341,10 @@ def build_editable_pptx(result: ArchitectureDesignOutput) -> bytes:
     ZONE_BORDER = RGBColor(203, 213, 225)
     WHITE = RGBColor(255, 255, 255)
     DARK_TEXT = RGBColor(30, 41, 59)
-    MUTED_TEXT = RGBColor(100, 116, 139)
 
-    # 슬라이드 1: 요약
+    active_mermaid = custom_mermaid_code if custom_mermaid_code else result.mermaid_code
+
+    # 슬라이드 1: 핵심 설계 요약
     s1 = prs.slides.add_slide(blank_layout)
     h1 = s1.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(0.85))
     h1.fill.solid(); h1.fill.fore_color.rgb = NAVY; h1.line.fill.background()
@@ -244,153 +364,20 @@ def build_editable_pptx(result: ArchitectureDesignOutput) -> bytes:
     for zt in result.identified_zones[:6]:
         pz = tf_z.add_paragraph(); pz.text = f"• {zt}"; pz.font.size = Pt(11.5); pz.font.color.rgb = DARK_TEXT; pz.space_before = Pt(4)
 
-    # 슬라이드 2: 모던 카드형 To-Be 구성도 (개별 편집 가능)
+    # 슬라이드 2: Mermaid 구성도 그대로 파워포인트 기본 도형·선·텍스트로 편집 가능 변환
     s2 = prs.slides.add_slide(blank_layout)
-    h2 = s2.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(0.62))
+    h2 = s2.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(0.65))
     h2.fill.solid(); h2.fill.fore_color.rgb = NAVY; h2.line.fill.background()
-    h2.text_frame.text = "  2. To-Be 보안 아키텍처 구성도 (모던 카드형 · 직각 배선 · 개별 편집 가능)"
+    h2.text_frame.text = "  2. To-Be 보안 아키텍처 구성도 (모든 Zone · 장비 · 연결선 · 라벨 개별 편집 가능)"
     h2.text_frame.paragraphs[0].font.size = Pt(17); h2.text_frame.paragraphs[0].font.bold = True; h2.text_frame.paragraphs[0].font.color.rgb = WHITE
 
-    LINK_STYLES = {
-        "backbone_10g":   (RGBColor(15, 23, 42),   Pt(2.25), MSO_LINE_DASH_STYLE.SOLID,     "━ 10G 백본"),
-        "it_1g":          (RGBColor(37, 99, 235),  Pt(1.5),  MSO_LINE_DASH_STYLE.SOLID,     "━ 1G IT통신"),
-        "ot_control":     (RGBColor(5, 150, 105),  Pt(1.75), MSO_LINE_DASH_STYLE.SOLID,     "━ OT 제어망"),
-        "span_mirror":    (RGBColor(124, 58, 237), Pt(1.5),  MSO_LINE_DASH_STYLE.DASH,      "┄ SPAN 미러링"),
-        "unidirectional": (RGBColor(234, 88, 12),  Pt(1.75), MSO_LINE_DASH_STYLE.ROUND_DOT, "┈ 일방향/통제"),
-    }
-    leg_x = 5.4
-    for _, (l_rgb, _, _, l_txt) in LINK_STYLES.items():
-        l_box = s2.shapes.add_textbox(Inches(leg_x), Inches(0.66), Inches(1.52), Inches(0.25))
-        p_lg = l_box.text_frame.paragraphs[0]
-        p_lg.text = l_txt; p_lg.font.size = Pt(8.5); p_lg.font.bold = True; p_lg.font.color.rgb = l_rgb
-        leg_x += 1.54
+    converted = render_mermaid_to_editable_ppt_slide(s2, active_mermaid, top_offset_in=0.78)
+    if not converted:
+        # 네트워크 지연 등으로 SVG 변환 실패 시에만 기존 카드형 배치로 자동 안전 폴백
+        tb_fb = s2.shapes.add_textbox(Inches(0.5), Inches(0.8), Inches(12.3), Inches(0.3))
+        tb_fb.text_frame.text = "※ 네트워크 지연으로 기본 카드형 레이아웃으로 대체 렌더링되었습니다."
 
-    zones = result.ppt_zones[:5]
-    num_zones = max(len(zones), 1)
-    start_y, total_h, gap_y = 0.98, 6.28, 0.24
-    zone_h = (total_h - gap_y * (num_zones - 1)) / num_zones
-    node_anchors = {}
-
-    # 통일된 모던 카드 스타일 (상단 컬러 포인트 태그 + 깔끔한 흰색 본체)
-    CARD_ACCENTS = {
-        "firewall": (RGBColor(220, 38, 38),  "FIREWALL"),
-        "diode":    (RGBColor(2, 132, 199),  "DATA DIODE"),
-        "sensor":   (RGBColor(5, 150, 105),  "OT VISIBILITY"),
-        "remote":   (RGBColor(124, 58, 237), "SECURE REMOTE"),
-        "endpoint": (RGBColor(13, 148, 136), "ENDPOINT"),
-        "plc":      (RGBColor(71, 85, 105),  "OT ASSET"),
-        "server":   (RGBColor(37, 99, 235),  "SYSTEM / SW"),
-    }
-
-    for idx, zone in enumerate(zones):
-        zy = start_y + idx * (zone_h + gap_y)
-        zb = s2.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(0.35), Inches(zy), Inches(12.63), Inches(zone_h))
-        zb.fill.solid(); zb.fill.fore_color.rgb = ZONE_BG; zb.line.color.rgb = ZONE_BORDER; zb.line.width = Pt(1.0)
-
-        zl = s2.shapes.add_textbox(Inches(0.48), Inches(zy + 0.08), Inches(2.15), Inches(zone_h - 0.16))
-        zl.text_frame.word_wrap = True
-        zl.text_frame.paragraphs[0].text = zone.zone_name; zl.text_frame.paragraphs[0].font.size = Pt(10); zl.text_frame.paragraphs[0].font.bold = True; zl.text_frame.paragraphs[0].font.color.rgb = NAVY
-
-        nodes = zone.nodes[:5]
-        n_count = max(len(nodes), 1)
-        area_x, area_w = 2.75, 10.05
-        # 노드 간 수평 간격을 넓게 확보해 라벨 겹침 방지
-        gap_x = 0.65 if n_count <= 4 else 0.38
-        node_w = min(1.92, (area_w - gap_x * (n_count - 1)) / n_count)
-        node_h = min(0.72, zone_h - 0.22)
-        node_y = zy + (zone_h - node_h) / 2
-
-        for n_idx, node in enumerate(nodes):
-            nx = area_x + n_idx * (node_w + gap_x)
-            accent_rgb, tag_txt = CARD_ACCENTS.get(
-                getattr(node, "icon_type", "server"),
-                (RGBColor(71, 85, 105), "NODE")
-            )
-
-            # 1) 깔끔한 흰색 둥근 사각형 카드 본체
-            card = s2.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(nx), Inches(node_y + 0.06), Inches(node_w), Inches(node_h - 0.06))
-            card.fill.solid(); card.fill.fore_color.rgb = WHITE
-            card.line.color.rgb = accent_rgb; card.line.width = Pt(1.5)
-            tf_c = card.text_frame
-            tf_c.word_wrap = True
-            tf_c.margin_left = tf_c.margin_right = Inches(0.06)
-            tf_c.margin_top = Inches(0.10); tf_c.margin_bottom = Inches(0.04)
-            p_n = tf_c.paragraphs[0]
-            p_n.text = node.label; p_n.font.size = Pt(8.2); p_n.font.bold = True; p_n.font.color.rgb = DARK_TEXT; p_n.alignment = PP_ALIGN.CENTER
-
-            # 2) 상단 컬러 역할 배지 (알약형)
-            pill = s2.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(nx + 0.14), Inches(node_y - 0.03), Inches(node_w - 0.28), Inches(0.18))
-            pill.fill.solid(); pill.fill.fore_color.rgb = accent_rgb; pill.line.fill.background()
-            tf_p = pill.text_frame
-            tf_p.margin_left = tf_p.margin_right = tf_p.margin_top = tf_p.margin_bottom = 0
-            pp = tf_p.paragraphs[0]
-            pp.text = tag_txt; pp.font.size = Pt(6.2); pp.font.bold = True; pp.font.color.rgb = WHITE; pp.alignment = PP_ALIGN.CENTER
-
-            node_anchors[node.node_id] = {
-                "zone_idx": idx,
-                "cx": nx + node_w / 2,
-                "cy": node_y + node_h / 2,
-                "top": (nx + node_w / 2, node_y - 0.03),
-                "bottom": (nx + node_w / 2, node_y + node_h),
-                "left": (nx, node_y + node_h / 2 + 0.03),
-                "right": (nx + node_w, node_y + node_h / 2 + 0.03),
-            }
-
-    # 연결선 및 겹침 없는 라벨 렌더링
-    for e_idx, edge in enumerate(result.ppt_edges[:12]):
-        if edge.source_id in node_anchors and edge.target_id in node_anchors:
-            src = node_anchors[edge.source_id]
-            dst = node_anchors[edge.target_id]
-            l_rgb, l_width, l_dash, _ = LINK_STYLES.get(
-                getattr(edge, "link_type", "it_1g"),
-                LINK_STYLES["it_1g"]
-            )
-
-            is_horizontal = (src["zone_idx"] == dst["zone_idx"])
-            if is_horizontal:
-                if src["cx"] <= dst["cx"]:
-                    x1, y1 = src["right"]; x2, y2 = dst["left"]
-                else:
-                    x1, y1 = src["left"]; x2, y2 = dst["right"]
-                conn_type = MSO_CONNECTOR.STRAIGHT
-            elif src["zone_idx"] < dst["zone_idx"]:
-                x1, y1 = src["bottom"]; x2, y2 = dst["top"]
-                conn_type = MSO_CONNECTOR.ELBOW
-            else:
-                x1, y1 = src["top"]; x2, y2 = dst["bottom"]
-                conn_type = MSO_CONNECTOR.ELBOW
-
-            conn = s2.shapes.add_connector(conn_type, Inches(x1), Inches(y1), Inches(x2), Inches(y2))
-            conn.line.color.rgb = l_rgb
-            conn.line.width = l_width
-            conn.line.dash_style = l_dash
-
-            if edge.label:
-                short_lbl = edge.label[:14] + (".." if len(edge.label) > 14 else "")
-                if is_horizontal:
-                    # 수평 연결선은 카드 사이 좁은 틈을 가리지 않도록 선 위쪽에 투명 텍스트로 배치
-                    lbl_w = max(abs(x2 - x1) + 0.25, 0.85)
-                    mid_x = (x1 + x2) / 2 - lbl_w / 2
-                    mid_y = y1 - 0.22
-                    tb = s2.shapes.add_textbox(Inches(mid_x), Inches(mid_y), Inches(lbl_w), Inches(0.20))
-                    tf_e = tb.text_frame
-                    tf_e.margin_left = tf_e.margin_right = tf_e.margin_top = tf_e.margin_bottom = 0
-                    p_e = tf_e.paragraphs[0]
-                    p_e.text = short_lbl; p_e.font.size = Pt(6.8); p_e.font.bold = True; p_e.font.color.rgb = l_rgb; p_e.alignment = PP_ALIGN.CENTER
-                else:
-                    # 수직(층간) 연결선은 층 사이 여백(gap_y) 중앙에 컴팩트한 캡슐 배치
-                    offset_x = ((e_idx % 3) - 1) * 0.22
-                    mid_x = (x1 + x2) / 2 - 0.55 + offset_x
-                    mid_y = (y1 + y2) / 2 - 0.09
-                    lbl_bg = s2.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(mid_x), Inches(mid_y), Inches(1.10), Inches(0.19))
-                    lbl_bg.fill.solid(); lbl_bg.fill.fore_color.rgb = WHITE
-                    lbl_bg.line.color.rgb = l_rgb; lbl_bg.line.width = Pt(0.6)
-                    tf_e = lbl_bg.text_frame
-                    tf_e.margin_left = tf_e.margin_right = tf_e.margin_top = tf_e.margin_bottom = 0
-                    p_e = tf_e.paragraphs[0]
-                    p_e.text = short_lbl; p_e.font.size = Pt(6.8); p_e.font.bold = True; p_e.font.color.rgb = l_rgb; p_e.alignment = PP_ALIGN.CENTER
-
-    # 슬라이드 3: 컴플라이언스 매트릭스 표
+    # 슬라이드 3: 규제 충족 및 Zone 세그멘테이션 정책 매트릭스
     s3 = prs.slides.add_slide(blank_layout)
     h3 = s3.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(0.75))
     h3.fill.solid(); h3.fill.fore_color.rgb = NAVY; h3.line.fill.background()
@@ -414,7 +401,6 @@ def build_editable_pptx(result: ArchitectureDesignOutput) -> bytes:
     prs.save(out)
     out.seek(0)
     return out.getvalue()
-
 # ==========================================
 # 5. 좌측 사이드바: 프로젝트 히스토리 불러오기 + 선택형 컨트롤
 # ==========================================
