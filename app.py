@@ -548,7 +548,19 @@ def render_design_card(result_dict: dict, msg_idx: int):
         key=f"dl_pptx_{msg_idx}",
         type="primary"
     )
-
+def render_mermaid_diagram(mermaid_code: str, height: int = 520):
+    safe_code = mermaid_code.replace("`", "\\`")
+    html_code = f"""
+    <div class="mermaid" style="background:white; padding:12px; border-radius:8px; overflow-x:auto;">
+    {safe_code}
+    </div>
+    <script type="module">
+      import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+      mermaid.initialize({{ startOnLoad: true, theme: 'default', securityLevel: 'loose' }});
+    </script>
+    """
+    components.html(html_code, height=height, scrolling=True)
+    
     t1, t2, t3 = st.tabs(["📊 구성도 미리보기", "📋 규제·세그멘테이션 매트릭스", "📝 설계 요약 및 Mermaid 코드"])
     with t1:
         render_mermaid_diagram(current_code, height=520)
