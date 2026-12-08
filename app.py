@@ -551,7 +551,7 @@ def render_design_card(result_dict: dict, msg_idx: int):
 
     t1, t2, t3 = st.tabs(["📊 구성도 미리보기", "📋 규제·세그멘테이션 매트릭스", "📝 설계 요약 및 Mermaid 코드"])
     with t1:
-        render_mermaid(result_obj.mermaid_code, key_suffix=str(msg_idx))
+        render_mermaid_diagram(current_code, height=520)
     with t2:
         df = pd.DataFrame([item.model_dump() for item in result_obj.compliance_matrix])
         df.columns = ["조항/세그먼트 구간", "보안 영역", "As-Is 취약점/혼재", "To-Be 통제/허용정책", "충족 근거"]
